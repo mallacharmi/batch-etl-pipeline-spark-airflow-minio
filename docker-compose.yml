@@ -1,0 +1,261 @@
+# ============================================================================
+# Batch ETL Pipeline — Spark + Airflow + MinIO + Postgres + Streamlit
+# ============================================================================
+
+networks:
+  data_pipeline_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  minio_data:
+
+x-airflow-common-env: &airflow-common-env
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__FERNET_KEY: ""
+  AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+  MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+  MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+  MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+  BRONZE_BUCKET: ${BRONZE_BUCKET}
+  SILVER_BUCKET: ${SILVER_BUCKET}
+  GOLD_BUCKET: ${GOLD_BUCKET}
+  SPARK_MASTER_URL: ${SPARK_MASTER_URL}
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+
+x-airflow-common-volumes: &airflow-common-volumes
+  - ./dags:/opt/airflow/dags
+  - ./jobs:/opt/airflow/jobs
+  - ./scripts:/opt/airflow/scripts
+  - ./generator:/opt/airflow/generator
+  - ./logs:/opt/airflow/logs
+  - ./plugins:/opt/airflow/plugins
+
+services:
+  # ----------------------------------------------------------------------
+  # PostgreSQL — Airflow metadata DB + Gold layer data warehouse
+  # ----------------------------------------------------------------------
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - data_pipeline_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------------------
+  # MinIO — S3-compatible object storage (data lake)
+  # ----------------------------------------------------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    restart: always
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${MINIO_API_PORT}:9000"
+      - "${MINIO_CONSOLE_PORT}:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - data_pipeline_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ----------------------------------------------------------------------
+  # MinIO Client — provisions bronze/silver/gold buckets on startup
+  # ----------------------------------------------------------------------
+  minio-mc:
+    image: minio/mc:latest
+    container_name: minio-mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      until (mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD}) do
+        echo 'waiting for minio...'; sleep 2;
+      done;
+      mc mb --ignore-existing myminio/${BRONZE_BUCKET};
+      mc mb --ignore-existing myminio/${SILVER_BUCKET};
+      mc mb --ignore-existing myminio/${GOLD_BUCKET};
+      mc anonymous set download myminio/${BRONZE_BUCKET} || true;
+      echo 'buckets provisioned: ${BRONZE_BUCKET}, ${SILVER_BUCKET}, ${GOLD_BUCKET}';
+      exit 0;
+      "
+    networks:
+      - data_pipeline_net
+
+  # ----------------------------------------------------------------------
+  # Spark Master
+  #
+  # NOTE: We use the official "spark" Docker Official Image (apache/spark-docker
+  # project) rather than bitnami/spark. Bitnami moved most of its images
+  # (including Spark) behind a paid "Bitnami Secure Images" subscription in
+  # 2026, so bitnami/spark:* tags are no longer pullable for free. The
+  # official image has a different startup mechanism (no SPARK_MODE env var):
+  # we explicitly invoke start-master.sh / start-worker.sh via the container
+  # command.
+  # ----------------------------------------------------------------------
+  spark-master:
+    image: spark:3.5.8-python3
+    container_name: spark-master
+    user: root
+    entrypoint: /bin/bash
+    command: -c "/opt/spark/sbin/start-master.sh && tail -f /opt/spark/logs/*.out"
+    ports:
+      - "7077:7077"
+      - "8082:8080"   # Spark UI mapped to host 8082 to avoid clash with Airflow
+    volumes:
+      - ./jobs:/opt/spark/jobs
+    networks:
+      - data_pipeline_net
+
+  # ----------------------------------------------------------------------
+  # Spark Worker
+  # ----------------------------------------------------------------------
+  spark-worker:
+    image: spark:3.5.8-python3
+    container_name: spark-worker
+    user: root
+    depends_on:
+      - spark-master
+    entrypoint: /bin/bash
+    command: -c "/opt/spark/sbin/start-worker.sh spark://spark-master:7077 --memory 2G --cores 2 && tail -f /opt/spark/logs/*.out"
+    volumes:
+      - ./jobs:/opt/spark/jobs
+    networks:
+      - data_pipeline_net
+
+  # ----------------------------------------------------------------------
+  # Airflow Init — runs DB migration + creates the admin user, then exits
+  # ----------------------------------------------------------------------
+  airflow-init:
+    build:
+      context: ./airflow
+    container_name: airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *airflow-common-env
+    volumes: *airflow-common-volumes
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username "${AIRFLOW_ADMIN_USER}" \
+          --password "${AIRFLOW_ADMIN_PASSWORD}" \
+          --firstname "${AIRFLOW_ADMIN_FIRSTNAME}" \
+          --lastname "${AIRFLOW_ADMIN_LASTNAME}" \
+          --role Admin \
+          --email "${AIRFLOW_ADMIN_EMAIL}" || true
+        airflow connections delete minio_s3_conn || true
+        airflow connections add 'minio_s3_conn' \
+          --conn-type 'aws' \
+          --conn-extra "{\"endpoint_url\": \"${MINIO_ENDPOINT}\", \"aws_access_key_id\": \"${MINIO_ROOT_USER}\", \"aws_secret_access_key\": \"${MINIO_ROOT_PASSWORD}\"}"
+        airflow connections delete postgres_dw_conn || true
+        airflow connections add 'postgres_dw_conn' \
+          --conn-type 'postgres' \
+          --conn-host 'postgres' \
+          --conn-schema "${POSTGRES_DB}" \
+          --conn-login "${POSTGRES_USER}" \
+          --conn-password "${POSTGRES_PASSWORD}" \
+          --conn-port 5432
+        airflow connections delete spark_default || true
+        airflow connections add 'spark_default' \
+          --conn-type 'spark' \
+          --conn-host 'spark-master' \
+          --conn-port 7077
+    networks:
+      - data_pipeline_net
+
+  # ----------------------------------------------------------------------
+  # Airflow Webserver
+  # ----------------------------------------------------------------------
+  airflow-webserver:
+    build:
+      context: ./airflow
+    container_name: airflow-webserver
+    restart: always
+    depends_on:
+      - airflow-init
+    environment:
+      <<: *airflow-common-env
+    volumes: *airflow-common-volumes
+    ports:
+      - "8081:8080"
+    command: webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - data_pipeline_net
+
+  # ----------------------------------------------------------------------
+  # Airflow Scheduler
+  # ----------------------------------------------------------------------
+  airflow-scheduler:
+    build:
+      context: ./airflow
+    container_name: airflow-scheduler
+    restart: always
+    depends_on:
+      - airflow-init
+    environment:
+      <<: *airflow-common-env
+    volumes: *airflow-common-volumes
+    command: scheduler
+    networks:
+      - data_pipeline_net
+
+  # ----------------------------------------------------------------------
+  # Streamlit Dashboard
+  # ----------------------------------------------------------------------
+  streamlit:
+    build:
+      context: ./streamlit_app
+    container_name: streamlit
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "8501:8501"
+    networks:
+      - data_pipeline_net
